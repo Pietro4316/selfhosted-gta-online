@@ -713,7 +713,11 @@ void logNpCall(const char* name, int value) {
 // registration, then deliver one synthetic SignedIn/Reachable event from
 // the first CheckCallback after the game's user id is known (harvested
 // from its own GetState-style calls below).
-using NpStateCallbackLegacyFn = void (*)(int32_t userId, uint32_t state, void* npId, void* userdata);
+// Legacy (non-"A") registration: the callback takes only (state, userdata).
+// The previous 4-argument form (userId, state, npId, userdata) shifted every
+// argument by two slots, so the game received `2` as its userdata pointer and
+// crashed on the first delivery.
+using NpStateCallbackLegacyFn = void (*)(uint32_t state, void* userdata);
 using NpStateCallbackAFn = void (*)(int32_t userId, uint32_t state, void* userdata);
 using NpReachabilityCallbackFn = void (*)(int32_t userId, uint32_t reachability, void* userdata);
 using NpRegisterCallbackFn = int (*)(void* callback, void* userdata);
@@ -796,17 +800,15 @@ void deactivateStateCallbacks(int kind, int handle) {
 void firePendingNpCallbacks() {
     if (!g_fireNpCallbacks) return;
     if (!g_haveNpUserId) return;
-    // OrbisNpId: OrbisNpOnlineId handle (20 bytes) + 16 reserved bytes.
-    uint8_t npId[36] = {};
-    const char* name = "LSO_Player";
-    for (int i = 0; name[i] != '\0' && i < 16; ++i) npId[i] = static_cast<uint8_t>(name[i]);
-
     for (auto& entry : g_stateCallbacks) {
         if (!entry.active || entry.fired || !entry.fn) continue;
         entry.fired = true;
+        // Logged BEFORE the call: if the game's callback faults, the last log
+        // line names the callback kind that was being delivered.
+        log(std::string("np firing SignedIn callback kind=") + std::to_string(entry.kind) +
+            " uid=" + std::to_string(g_lastNpUserId));
         if (entry.kind == 0) {
-            reinterpret_cast<NpStateCallbackLegacyFn>(entry.fn)(
-                g_lastNpUserId, 2 /* SignedIn */, npId, entry.userdata);
+            reinterpret_cast<NpStateCallbackLegacyFn>(entry.fn)(2 /* SignedIn */, entry.userdata);
         } else {
             reinterpret_cast<NpStateCallbackAFn>(entry.fn)(
                 g_lastNpUserId, 2 /* SignedIn */, entry.userdata);
