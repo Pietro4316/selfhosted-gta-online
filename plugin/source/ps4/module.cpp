@@ -120,15 +120,24 @@ lso::http::Server* g_server = nullptr;
 // the modules appear (~60 s), then stop; the first-connection trigger in
 // the HTTP server remains as a backstop.
 void* hookPollThread(void*) {
-    for (int attempt = 0; attempt < 240; ++attempt) {
+    for (int attempt = 0; attempt < 1200; ++attempt) {
         if (lso::ps4::armHooks(false)) {
             lso::ps4::log("network hooks armed (boot poller)");
             return nullptr;
         }
-        usleep(250 * 1000);
+        usleep(50 * 1000);
     }
     lso::ps4::log("network hooks NOT armed after 60s (modules never loaded?)");
     return nullptr;
+}
+
+void startHookPoller() {
+    pthread_t hookThread = 0;
+    if (pthread_create(&hookThread, nullptr, hookPollThread, nullptr) == 0) {
+        pthread_detach(hookThread);
+    } else {
+        lso::ps4::log("hook poller thread failed to spawn; first-connection trigger remains");
+    }
 }
 #endif
 
@@ -160,6 +169,20 @@ bool initializePlugin() {
             return false;
         }
     }
+
+#if defined(__ORBIS__)
+    // Arm the NP/network hooks FIRST, before the slow steps below (param.sfo
+    // retries, SQLite migration, eboot patching). The game registers its NP
+    // state callbacks during its own start-up; a hook installed after that
+    // never sees the registration and so can never deliver the SignedIn
+    // event, which leaves the Online menu disabled. The poller is idempotent
+    // and keeps retrying until the NP/HTTP/Net modules are loaded.
+    // Marker file /data/lso/late_hooks restores the previous order (poller
+    // started after the game module is patched) for console A/B testing.
+    const bool lateHooks = lso::ps4::fileExists("/data/lso/late_hooks");
+    lso::ps4::log(std::string("hook arming: ") + (lateHooks ? "late (marker present)" : "early"));
+    if (!lateHooks) startHookPoller();
+#endif
 
     // APP_VER sources, in order: the game's own param.sfo via the /app0
     // symlink, then the same file through the real sandbox mount (some
@@ -351,7 +374,12 @@ bool initializePlugin() {
     std::size_t wildcardPatches = 0;
     std::size_t schemePatches = 0;
     std::size_t bytePatches = 0;
+    // Marker /data/lso/no_string_patch skips the host/scheme string rewrites
+    // (console bisect switch); byte patches stay governed by the descriptor.
+    const bool skipStringPatch = lso::ps4::fileExists("/data/lso/no_string_patch");
+    lso::ps4::log(std::string("string patching: ") + (skipStringPatch ? "SKIPPED (marker)" : "on"));
     for (const lso::ps4::ModuleRange& segment : segments) {
+        if (!skipStringPatch) {
         hostPatches += lso::ps4::applyHostStrings(
             segment.base,
             segment.size,
@@ -367,6 +395,7 @@ bool initializePlugin() {
             segment.size,
             descriptor.schemeStrings
         );
+        }
         bytePatches += lso::ps4::applyBytePatches(
             segment.base,
             segment.size,
@@ -395,16 +424,8 @@ bool initializePlugin() {
     }
 
 #if defined(__ORBIS__)
-    // Arm the network hooks as soon as the game's networking modules
-    // load — they must be live before the first ROS attempt, not after.
-    {
-        pthread_t hookThread = 0;
-        if (pthread_create(&hookThread, nullptr, hookPollThread, nullptr) == 0) {
-            pthread_detach(hookThread);
-        } else {
-            lso::ps4::log("hook poller thread failed to spawn; first-connection trigger remains");
-        }
-    }
+    // Late arming (only with the late_hooks marker): as in the original design.
+    if (lateHooks) startHookPoller();
 #endif
 
     // Startup health notification: one toast summarizing the checked state.
@@ -465,7 +486,7 @@ void* bootThread(void*) {
     lso::ps4::logRaw("[boot] thread entered");
     // Build marker: bump the letter on every console upload so the log
     // proves which binary actually ran (the PRX size alone does not).
-    lso::ps4::logRaw("[boot] build lso-20261115z (np-auth + userservice hooks, multi-module resolve)");
+    lso::ps4::logRaw("[boot] build lso-20261220b (bisect switches)");
 
     // Primitive probes, each bracketed by allocation-free markers: if any
     // libc/libc++ primitive is unusable in the game process the log names

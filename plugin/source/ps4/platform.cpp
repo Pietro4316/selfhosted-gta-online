@@ -26,6 +26,9 @@ std::atomic<int> g_hooksArmed{0};
 // Tracked separately: the game loads the NP stack later than libSceHttp,
 // and arming is only complete when both layers are in.
 std::atomic<int> g_npArmed{0};
+// libSceNpAuth is loaded after libSceNpManager; its hooks are installed in a
+// separate stage so arming early does not miss them.
+std::atomic<int> g_authArmed{0};
 // The verbose inventory runs once; later armHooks(true) calls (every HTTP
 // connection) downgrade to quiet so they cannot spam the boot log while
 // the NP module is still loading.
@@ -122,7 +125,23 @@ std::vector<ModuleRange> findGameModuleSegments() {
 }
 
 bool armHooks(bool verbose) {
-    if (g_hooksArmed.load() != 0 && g_npArmed.load() != 0) return true;
+    if (g_hooksArmed.load() != 0 && g_npArmed.load() != 0 && g_authArmed.load() != 0) return true;
+    // Console bisect switches (marker files, read once): each one disables a
+    // whole family of hooks so a crash can be pinned down without rebuilding.
+    static bool switchesRead = false;
+    static bool skipHttp = false;
+    static bool skipNp = false;
+    static bool skipUser = false;
+    static int authWaitPasses = 0;
+    if (!switchesRead) {
+        switchesRead = true;
+        skipHttp = fileExists("/data/lso/no_http_hooks");
+        skipNp = fileExists("/data/lso/no_np_hooks");
+        skipUser = fileExists("/data/lso/no_user_hooks");
+        lso::ps4::log(std::string("hook switches: no_http_hooks=") + (skipHttp ? "on" : "off") +
+                      " no_np_hooks=" + (skipNp ? "on" : "off") +
+                      " no_user_hooks=" + (skipUser ? "on" : "off"));
+    }
     if (verbose && g_verboseInventoried.exchange(1) != 0) verbose = false;
     // Shadow the namespace logger so the boot poller can retry quietly
     // while the game's networking modules are still loading; only the
@@ -149,9 +168,11 @@ bool armHooks(bool verbose) {
     // Every loaded NP-family module (Manager, ManagerForToolkit, Auth...):
     // the game may resolve its NP symbols from any of them, so dlsym tries
     // each handle until one answers. UserService is tracked separately.
-    int32_t npHandles[6] = {-1, -1, -1, -1, -1, -1};
-    char npModuleNames[6][64] = {};
+    int32_t npHandles[12] = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
+    char npModuleNames[12][64] = {};
     int npModuleCount = 0;
+    bool haveNpManager = false;
+    bool haveNpAuth = false;
     int32_t userServiceHandle = -1;
     for (std::size_t index = 0; index < count && index < 256; ++index) {
         OrbisKernelModuleInfo info{};
@@ -185,7 +206,9 @@ bool armHooks(bool verbose) {
         if (kernelHandle < 0 && std::strstr(info.name, "libkernel") != nullptr) {
             kernelHandle = handles[index];
         }
-        if (std::strstr(info.name, "Np") != nullptr && npModuleCount < 6) {
+        if (std::strstr(info.name, "NpManager") != nullptr) haveNpManager = true;
+        if (std::strstr(info.name, "NpAuth") != nullptr) haveNpAuth = true;
+        if (std::strstr(info.name, "Np") != nullptr && npModuleCount < 12) {
             npHandles[npModuleCount] = handles[index];
             std::strncpy(npModuleNames[npModuleCount], info.name, 63);
             ++npModuleCount;
@@ -228,7 +251,7 @@ bool armHooks(bool verbose) {
     }
 
     // Arm the P1 HTTP interception so every real request URL is logged.
-    installHttpHooks(createRequestWithUrl, createConnectionWithUrl);
+    if (!skipHttp) installHttpHooks(createRequestWithUrl, createConnectionWithUrl);
 
     // The game's own ROS/download stack bypasses libSceHttp; resolve the
     // host/path HTTP variants and the network resolver, then arm the net hooks
@@ -275,8 +298,10 @@ bool armHooks(bool verbose) {
     } else {
         log("libSceNet: not loaded");
     }
-    installNetHooks(resolverNtoa, httpCreateConnection, httpCreateRequest);
-    installSocketHooks(resolverMulti, netConnect);
+    if (!skipHttp) {
+        installNetHooks(resolverNtoa, httpCreateConnection, httpCreateRequest);
+        installSocketHooks(resolverMulti, netConnect);
+    }
 
     // The game's own HTTP transport calls libc send/connect directly.
     void* libcSend = nullptr;
@@ -289,7 +314,7 @@ bool armHooks(bool verbose) {
     if (!libcConnect && kernelHandle >= 0) sceKernelDlsym(kernelHandle, "connect", &libcConnect);
     logTag("libc send", static_cast<long>(reinterpret_cast<std::uintptr_t>(libcSend)));
     logTag("libc connect", static_cast<long>(reinterpret_cast<std::uintptr_t>(libcConnect)));
-    installRawNetHooks(libcSend, libcConnect);
+    if (!skipHttp) installRawNetHooks(libcSend, libcConnect);
     g_hooksArmed.store(1);
 
     // NP status gates: the game consults the NP stack for sign-in state,
@@ -299,7 +324,9 @@ bool armHooks(bool verbose) {
     // across all of them and arm the forcing hooks (hooks.cpp). Resolution
     // lines bypass the verbose gate on purpose: they are one-time evidence
     // of which module actually served each export.
-    if (npModuleCount > 0 && g_npArmed.load() == 0) {
+    // Wait for libSceNpManager itself: arming early must not conclude on a
+    // pass where only libSceNpCommon is loaded.
+    if (haveNpManager && g_npArmed.load() == 0) {
         for (int m = 0; m < npModuleCount; ++m) {
             lso::ps4::log(std::string("np module: ") + npModuleNames[m]);
         }
@@ -335,8 +362,10 @@ bool armHooks(bool verbose) {
         };
         void* npAddr[11] = {};
         for (int i = 0; i < 11; ++i) npAddr[i] = resolveNp(kNpSymbols[i]);
-        installNpHooks(npAddr[0], npAddr[1], npAddr[2], npAddr[3], npAddr[4], npAddr[5],
-                       npAddr[6], npAddr[7], npAddr[8], npAddr[9], npAddr[10]);
+        if (!skipNp) {
+            installNpHooks(npAddr[0], npAddr[1], npAddr[2], npAddr[3], npAddr[4], npAddr[5],
+                           npAddr[6], npAddr[7], npAddr[8], npAddr[9], npAddr[10]);
+        }
 
         // Callback registration/delivery + remaining sync/async gates.
         static const char* const kNpCallbackSymbols[] = {
@@ -356,21 +385,11 @@ bool armHooks(bool verbose) {
         };
         void* npCbAddr[13] = {};
         for (int i = 0; i < 13; ++i) npCbAddr[i] = resolveNp(kNpCallbackSymbols[i]);
-        installNpCallbackHooks(npCbAddr[0], npCbAddr[1], npCbAddr[2], npCbAddr[3], npCbAddr[4],
-                               npCbAddr[5], npCbAddr[6], npCbAddr[7], npCbAddr[8], npCbAddr[9],
-                               npCbAddr[10], npCbAddr[11], npCbAddr[12]);
-
-        // NP authorization codes (libSceNpAuth may be its own module).
-        installNpAuthHooks(resolveNp("sceNpAuthCreateRequest"),
-                           resolveNp("sceNpAuthCreateAsyncRequest"),
-                           resolveNp("sceNpAuthGetAuthorizationCode"),
-                           resolveNp("sceNpAuthGetAuthorizationCodeA"),
-                           resolveNp("sceNpAuthGetAuthorizationCodeV3"),
-                           resolveNp("sceNpAuthGetIdToken"),
-                           resolveNp("sceNpAuthGetIdTokenA"),
-                           resolveNp("sceNpAuthGetIdTokenV3"),
-                           resolveNp("sceNpAuthPollAsync"),
-                           resolveNp("sceNpAuthWaitAsync"));
+        if (!skipNp) {
+            installNpCallbackHooks(npCbAddr[0], npCbAddr[1], npCbAddr[2], npCbAddr[3], npCbAddr[4],
+                                   npCbAddr[5], npCbAddr[6], npCbAddr[7], npCbAddr[8], npCbAddr[9],
+                                   npCbAddr[10], npCbAddr[11], npCbAddr[12]);
+        }
 
         // UserService sign-in state (separate module).
         if (userServiceHandle >= 0) {
@@ -383,19 +402,56 @@ bool armHooks(bool verbose) {
                 lso::ps4::log(std::string("user unresolved ") + symbol);
                 return nullptr;
             };
-            installUserServiceHooks(resolveUser("sceUserServiceGetEvent"),
-                                    resolveUser("sceUserServiceGetSigninState"),
-                                    resolveUser("sceUserServiceIsLoggedIn"),
-                                    resolveUser("sceUserServiceGetNpAccountId"));
+            void* userAddr[4] = {resolveUser("sceUserServiceGetEvent"),
+                                 resolveUser("sceUserServiceGetSigninState"),
+                                 resolveUser("sceUserServiceIsLoggedIn"),
+                                 resolveUser("sceUserServiceGetNpAccountId")};
+            if (!skipUser) installUserServiceHooks(userAddr[0], userAddr[1], userAddr[2], userAddr[3]);
         }
         g_npArmed.store(1);
-    } else if (npModuleCount == 0) {
-        log("Np modules: none loaded yet");
+    } else if (!haveNpManager) {
+        log("NpManager: not loaded yet");
     }
 
-    // Armed only when both layers are in; the boot poller keeps retrying
-    // (quietly, installs are once-only) until the NP stack appears.
-    return g_npArmed.load() != 0;
+    // NP authorization codes: libSceNpAuth loads later than libSceNpManager,
+    // so it is armed in its own stage, as soon as the module appears.
+    if (g_npArmed.load() != 0 && g_authArmed.load() == 0 && !haveNpAuth && skipNp) {
+        g_authArmed.store(1);
+    } else if (g_npArmed.load() != 0 && g_authArmed.load() == 0 && !haveNpAuth &&
+               ++authWaitPasses > 400) {
+        // ~20 s without libSceNpAuth: this build of the game does not use it.
+        lso::ps4::log("np auth module never appeared; continuing without NpAuth hooks");
+        g_authArmed.store(1);
+    }
+    if (g_npArmed.load() != 0 && g_authArmed.load() == 0 && haveNpAuth) {
+        auto resolveAuth = [&](const char* symbol) -> void* {
+            void* addr = nullptr;
+            for (int m = 0; m < npModuleCount; ++m) {
+                if (sceKernelDlsym(npHandles[m], symbol, &addr) == 0 && addr) {
+                    lso::ps4::log(std::string("np resolved ") + symbol + " from " +
+                                  npModuleNames[m]);
+                    return addr;
+                }
+            }
+            lso::ps4::log(std::string("np unresolved ") + symbol);
+            return nullptr;
+        };
+        if (!skipNp) installNpAuthHooks(resolveAuth("sceNpAuthCreateRequest"),
+                           resolveAuth("sceNpAuthCreateAsyncRequest"),
+                           resolveAuth("sceNpAuthGetAuthorizationCode"),
+                           resolveAuth("sceNpAuthGetAuthorizationCodeA"),
+                           resolveAuth("sceNpAuthGetAuthorizationCodeV3"),
+                           resolveAuth("sceNpAuthGetIdToken"),
+                           resolveAuth("sceNpAuthGetIdTokenA"),
+                           resolveAuth("sceNpAuthGetIdTokenV3"),
+                           resolveAuth("sceNpAuthPollAsync"),
+                           resolveAuth("sceNpAuthWaitAsync"));
+        g_authArmed.store(1);
+    }
+
+    // Armed only when every layer is in; the boot poller keeps retrying
+    // (quietly, installs are once-only) until the NP stack and NpAuth appear.
+    return g_npArmed.load() != 0 && g_authArmed.load() != 0;
 }
 
 void logModuleInventory() {

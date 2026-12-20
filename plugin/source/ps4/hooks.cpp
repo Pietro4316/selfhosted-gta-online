@@ -167,6 +167,35 @@ void* installDetour(void* target, void* hook, const char* name) {
     const std::uint64_t backAddress = reinterpret_cast<std::uint64_t>(code + stolen);
     std::memcpy(trampoline + stolen + 6, &backAddress, 8);
 
+    // The stolen bytes now run from the trampoline, not from the original
+    // address: RIP-relative operands (lea/mov reg,[rip+disp32]) must be
+    // re-based or they would address the wrong memory. Refuse the hook, before
+    // the target is touched, if the new displacement does not fit in 32 bits.
+    for (std::size_t offset = 0; offset < stolen;) {
+        const uint8_t* insn = code + offset;
+        const std::size_t length = prologueInsnLength(insn);
+        if (length == 0) break;
+        const bool ripRelative = insn[0] >= 0x48 && insn[0] <= 0x4F &&
+                                 (insn[1] == 0x8D || insn[1] == 0x8B) && (insn[2] & 0xC7) == 0x05;
+        if (ripRelative) {
+            std::int32_t disp = 0;
+            std::memcpy(&disp, insn + 3, 4);
+            const std::int64_t absoluteTarget =
+                static_cast<std::int64_t>(reinterpret_cast<std::intptr_t>(insn)) + 7 + disp;
+            const std::int64_t newDisp =
+                absoluteTarget -
+                (static_cast<std::int64_t>(reinterpret_cast<std::intptr_t>(trampoline + offset)) + 7);
+            if (newDisp < INT32_MIN || newDisp > INT32_MAX) {
+                log(std::string("hook refused (rip-relative out of range) ") + name);
+                return nullptr;
+            }
+            const std::int32_t fixed = static_cast<std::int32_t>(newDisp);
+            std::memcpy(trampoline + offset + 3, &fixed, 4);
+            log(std::string("hook relocated rip-relative operand ") + name);
+        }
+        offset += length;
+    }
+
     // Make the trampoline page executable, and the target's page writable+
     // executable. mprotect requires page-aligned addresses.
     if (sceKernelMprotect(g_trampolinePage, sizeof(g_trampolinePage), 0x7) != 0) {
@@ -718,6 +747,11 @@ int g_reachCallbackCount = 0;
 
 int32_t g_lastNpUserId = 0;
 bool g_haveNpUserId = false;
+// Diagnostic switch: callbacks the game registered are only captured by
+// default. Delivering the synthetic SignedIn event (which calls into game
+// code with an assumed signature) is enabled by creating the marker file
+// /data/lso/fire_np_callbacks; it is read once when the NP hooks install.
+bool g_fireNpCallbacks = false;
 
 void noteNpUserId(int32_t userId) {
     if (userId > 0) {
@@ -728,6 +762,8 @@ void noteNpUserId(int32_t userId) {
 
 void captureStateCallback(void* fn, void* userdata, int kind, int handle) {
     if (!fn || g_stateCallbackCount >= 8) return;
+    log(std::string("np captured state callback kind=") + std::to_string(kind) +
+        " fn=" + std::to_string(static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(fn))));
     CapturedStateCallback& entry = g_stateCallbacks[g_stateCallbackCount++];
     entry.fn = fn;
     entry.userdata = userdata;
@@ -758,6 +794,7 @@ void deactivateStateCallbacks(int kind, int handle) {
 }
 
 void firePendingNpCallbacks() {
+    if (!g_fireNpCallbacks) return;
     if (!g_haveNpUserId) return;
     // OrbisNpId: OrbisNpOnlineId handle (20 bytes) + 16 reserved bytes.
     uint8_t npId[36] = {};
@@ -1060,6 +1097,24 @@ void installNpCallbackHooks(void* registerState, void* registerStateA, void* reg
                             void* registerReachability, void* unregisterReachability,
                             void* checkCallback, void* checkCallbackForLib,
                             void* isPlusMember, void* getNpId, void* checkReachability) {
+    // Marker files (checked once) let a console test isolate a crash without
+    // rebuilding: no_np_register_hook skips every callback-registration hook,
+    // fire_np_callbacks enables delivery of the synthetic SignedIn event.
+    static bool switchesRead = false;
+    static bool skipRegisterHooks = false;
+    if (!switchesRead) {
+        switchesRead = true;
+        g_fireNpCallbacks = fileExists("/data/lso/fire_np_callbacks");
+        skipRegisterHooks = fileExists("/data/lso/no_np_register_hook");
+        log(std::string("np switches: fire_callbacks=") + (g_fireNpCallbacks ? "on" : "off") +
+            " skip_register_hooks=" + (skipRegisterHooks ? "on" : "off"));
+    }
+    if (skipRegisterHooks) {
+        registerState = nullptr;
+        registerStateA = nullptr;
+        registerToolkit = nullptr;
+        registerReachability = nullptr;
+    }
     if (registerState && !g_installedNpRegisterState) {
         void* trampoline = installDetour(registerState,
                                          reinterpret_cast<void*>(&lsoHookNpRegisterStateCallback),
@@ -1537,13 +1592,16 @@ UserServiceGetSigninStateFn g_trampolineUserGetSigninState = nullptr;
 UserServiceIsLoggedInFn g_trampolineUserIsLoggedIn = nullptr;
 UserServiceGetNpAccountIdFn g_trampolineUserGetNpAccountId = nullptr;
 bool g_userLoginEventDelivered = false;
+// Diagnostic switch (marker file /data/lso/no_user_login_event, read once
+// when the UserService hooks install): skip fabricating the LOGIN event.
+bool g_skipSyntheticLogin = false;
 
 } // namespace
 
 extern "C" int lsoHookUserServiceGetEvent(void* event) {
     int rc = -1;
     if (g_trampolineUserGetEvent) rc = g_trampolineUserGetEvent(event);
-    if (rc != 0 && !g_userLoginEventDelivered && event &&
+    if (rc != 0 && !g_userLoginEventDelivered && !g_skipSyntheticLogin && event &&
         reinterpret_cast<std::uintptr_t>(event) >= 0x10000) {
         // OrbisUserServiceEvent { int32 type; int32 userId } — LOGIN = 0.
         auto* words = static_cast<int32_t*>(event);
@@ -1597,6 +1655,12 @@ bool g_installedUserGetNpAccountId = false;
 
 void installUserServiceHooks(void* getEvent, void* getSigninState, void* isLoggedIn,
                              void* getNpAccountId) {
+    static bool loginSwitchRead = false;
+    if (!loginSwitchRead) {
+        loginSwitchRead = true;
+        g_skipSyntheticLogin = fileExists("/data/lso/no_user_login_event");
+        log(std::string("user switches: skip_synthetic_login=") + (g_skipSyntheticLogin ? "on" : "off"));
+    }
     if (getEvent && !g_installedUserGetEvent) {
         void* trampoline = installDetour(getEvent,
                                          reinterpret_cast<void*>(&lsoHookUserServiceGetEvent),
