@@ -699,9 +699,22 @@ void noteForcedPlusRequest(int reqId) {
 }
 
 void logNpCall(const char* name, int value) {
-    static std::map<std::string, int> shown;
-    if (++shown[name] <= 3) {
-        log(std::string("np ") + name + " value=" + std::to_string(value));
+    // Log up to 3 calls per name per 5-second window (not just the first 3
+    // ever), stamped with seconds since the first NP call, so a button press
+    // minutes after boot shows up as fresh lines instead of being swallowed.
+    struct Win { uint64_t start; int shown; };
+    static std::map<std::string, Win> wins;
+    static uint64_t t0 = 0;
+    const uint64_t now = sceKernelGetProcessTime(); // microseconds
+    if (t0 == 0) t0 = now;
+    Win& w = wins[name];
+    if (w.shown == 0 || now - w.start >= 5000000ULL) {
+        w.start = now;
+        w.shown = 0;
+    }
+    if (++w.shown <= 3) {
+        log(std::string("np t=") + std::to_string((now - t0) / 1000000ULL) + "s " + name +
+            " value=" + std::to_string(value));
     }
 }
 
